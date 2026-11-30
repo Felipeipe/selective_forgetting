@@ -6,23 +6,28 @@ import matplotlib.pyplot as plt
 import pandas as pd
 import torch
 import torch.nn.functional as F
+from lightning.pytorch.loggers import CSVLogger
 from torch import nn
 from torch.utils import data
 from torchmetrics.classification import MulticlassConfusionMatrix
 from ucimlrepo import fetch_ucirepo
 
 PROTECTED_ATTRS = ["sex", "race", "age"]
+# Features never used as model input:
+# - education: education-num already encodes it (one number per level);
+# - fnlwgt: a census sampling weight, must drop because it's "suggested" by Adult's documentation
+DROPPED_FEATURES = ["education", "fnlwgt"]
 
 
 class LitMLP(L.LightningModule):
-    def __init__(self, input_dim, hidden_dims, num_classes=2, lr=1e-3):
+    def __init__(self, input_dim, hidden_dims, activation_func, num_classes=2, lr=1e-3):
         super().__init__()
         self.save_hyperparameters()
 
         dims = [input_dim, *hidden_dims]
         layers = []
         for d_in, d_out in zip(dims[:-1], dims[1:]):  # type: ignore
-            layers += [nn.Linear(d_in, d_out), nn.ReLU()]
+            layers += [nn.Linear(d_in, d_out), activation_func]
         layers.append(nn.Linear(dims[-1], num_classes))
         self.net = nn.Sequential(*layers)
         self.test_cm = MulticlassConfusionMatrix(num_classes)
@@ -92,8 +97,11 @@ def split_indices(n, val_frac=0.15, test_frac=0.15, seed=0):
     return train_idx, val_idx, test_idx
 
 
-def load_adult(val_frac=0.15, test_frac=0.15, seed=0, protected_attributes=PROTECTED_ATTRS):
+def load_adult(
+    val_frac=0.15, test_frac=0.15, seed=0, protected_attributes=PROTECTED_ATTRS
+):
     X, y = fetch_adult(protected_attributes=protected_attributes)
+    X = X.drop(columns=DROPPED_FEATURES)
     y = y.str.strip().str.rstrip(".") == ">50K"
 
     num_cols = X.select_dtypes(include="number").columns
@@ -116,7 +124,7 @@ def load_adult(val_frac=0.15, test_frac=0.15, seed=0, protected_attributes=PROTE
     )
 
 
-def plot_confusion_matrix(cm, labels, path="confusion_matrix.png"):
+def plot_confusion_matrix(cm, labels, path="confusion_matrix.pdf"):
     fig, ax = plt.subplots()
     ax.imshow(cm, cmap="Blues")
     ax.set_xticks(range(len(labels)), labels)
@@ -129,26 +137,33 @@ def plot_confusion_matrix(cm, labels, path="confusion_matrix.png"):
     fig.savefig(path, bbox_inches="tight")
 
 
-
 if __name__ == "__main__":
     N_RUNS = 5
-    train, val, test = load_adult()
+    train, val, test = load_adult(protected_attributes=PROTECTED_ATTRS)
     input_dim = train.tensors[0].shape[1]
+    activation_functions = {"relu": nn.ReLU(), "gelu": nn.GELU()}
+    for act_name, func in activation_functions.items():
+        for seed in range(N_RUNS):
+            L.seed_everything(seed)
+            model = LitMLP(
+                input_dim, hidden_dims=[64, 32, 16], activation_func=func, lr=1e-3
+            )
+            logger = CSVLogger(
+                "lightning_logs",
+                name=f"activation_{act_name}",
+                version=seed,
+            )
+            trainer = L.Trainer(max_epochs=31, log_every_n_steps=10, logger=logger)
+            trainer.fit(
+                model,
+                data.DataLoader(train, batch_size=1024, shuffle=True, num_workers=0),
+                data.DataLoader(val, batch_size=1024, num_workers=0),
+            )
+            trainer.test(model, data.DataLoader(test, batch_size=1024, num_workers=0))
 
-    for seed in range(N_RUNS):
-        L.seed_everything(seed)
-        model = LitMLP(input_dim, hidden_dims=[64, 32, 16], lr=1e-3)
-        trainer = L.Trainer(max_epochs=31, log_every_n_steps=10)
-        trainer.fit(
-            model,
-            data.DataLoader(train, batch_size=1024, shuffle=True, num_workers=0),
-            data.DataLoader(val, batch_size=1024, num_workers=0),
-        )
-        trainer.test(model, data.DataLoader(test, batch_size=1024, num_workers=0))
-
-        print(model.confmat)
-        plot_confusion_matrix(
-            model.confmat,
-            ["<=50K", ">50K"],
-            path=Path(trainer.log_dir) / "confusion_matrix.pdf",  # type:ignore
-        )
+            print(model.confmat)
+            plot_confusion_matrix(
+                model.confmat,
+                ["<=50K", ">50K"],
+                path=Path(trainer.log_dir) / "confusion_matrix.pdf",  # type:ignore
+            )

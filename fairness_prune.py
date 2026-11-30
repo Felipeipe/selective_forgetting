@@ -21,11 +21,12 @@ import numpy as np
 import pandas as pd
 import torch
 
-from main import LitMLP, load_adult, fetch_adult
-from mutual_information import RUN, load_model, protected_attributes
+from main import fetch_adult, load_adult
+from mutual_information import ACTIVATION_FUNC, RUN, load_model, protected_attributes
+from prune import PRUNED_DIR
 from results import INK, LABELS, confusion_matrix
 
-ROOT_DIR = Path("pruned_models")
+ROOT_DIR = PRUNED_DIR  # pruned_models/<activation>, written by prune.py
 GRAPH_DIR = ROOT_DIR / "graphs"
 ORIGINAL_DIR = Path("experiments")
 CSV_PATH = ROOT_DIR / "fairness_metrics.csv"
@@ -36,6 +37,8 @@ REMOVED_ATTRS = ["sex", "race", "age"]
 # folder name of the pruned attribute -> column of the protected attribute
 ATTRIBUTE_COLUMN = {"Sexo": "sex", "Raza": "race", "Edad": "age"}
 ATTRIBUTE_LABEL = {"sex": "Sexo", "race": "Raza", "age": "Edad"}
+# pruned model compared with the original in the report (confusion matrices by sex)
+COMPARISON = {"attribute": "Sexo", "scalar": 0.5, "percentage": 0.2}
 
 
 def group_labels(Z):
@@ -72,11 +75,19 @@ def rates(cm):
 
 def evaluate(y, pred, groups):
     """Global accuracy, group metrics and gaps. Returns (row for the CSV, group confusion matrices)."""
-    row = {"accuracy": (y == pred).mean()}
+    overall = rates(confusion_matrix(y, pred))
+    row = {
+        "accuracy": overall["acc"],
+        "f1_macro": overall["f1"],
+        # mean of the recall of each class: TPR (>50K) and TNR = 1 - FPR (<=50K)
+        "balanced_accuracy": (overall["tpr"] + 1 - overall["fpr"]) / 2,
+    }
     cms = {}
     for attr, labels in groups.items():
         names = sorted(np.unique(labels))
-        cms[attr] = {g: confusion_matrix(y[labels == g], pred[labels == g]) for g in names}
+        cms[attr] = {
+            g: confusion_matrix(y[labels == g], pred[labels == g]) for g in names
+        }
         group_rates = {g: rates(cm) for g, cm in cms[attr].items()}
         for g, r in group_rates.items():
             for metric, value in r.items():
@@ -90,7 +101,9 @@ def evaluate(y, pred, groups):
 def plot_confusion_by_group(cms, title, path):
     """One row per protected attribute, one confusion matrix per group, normalized per true class."""
     n_cols = max(len(c) for c in cms.values())
-    fig, axes = plt.subplots(len(cms), n_cols, figsize=(1.6 * n_cols, 1.7 * len(cms)), squeeze=False)
+    fig, axes = plt.subplots(
+        len(cms), n_cols, figsize=(1.6 * n_cols, 1.7 * len(cms)), squeeze=False
+    )
     for row, (attr, group_cms) in enumerate(cms.items()):
         for col in range(n_cols):
             ax = axes[row, col]
@@ -102,8 +115,14 @@ def plot_confusion_by_group(cms, title, path):
             ax.imshow(norm, cmap="Blues", vmin=0, vmax=1)
             for i in range(2):
                 for j in range(2):
-                    ax.text(j, i, f"{norm[i, j]:.2f}", ha="center", va="center",
-                            color="white" if norm[i, j] > 0.5 else INK)
+                    ax.text(
+                        j,
+                        i,
+                        f"{norm[i, j]:.2f}",
+                        ha="center",
+                        va="center",
+                        color="white" if norm[i, j] > 0.5 else INK,
+                    )
             ax.set_title(f"{name} (n = {cm.sum()})", fontsize=7)
             ax.set_xticks(range(2), LABELS if row == len(cms) - 1 else [])
             ax.set_yticks(range(2), LABELS if col == 0 else [])
@@ -118,37 +137,110 @@ def plot_confusion_by_group(cms, title, path):
     plt.close(fig)
 
 
-def plot_grid(df, original, value_col, label, cmap, path, gap_of_pruned=False):
+def plot_confusion_comparison(cms_by_model, attr, path):
+    """Confusion matrices of the groups of one attribute (columns) for several models (rows),
+    normalized per true class. cms_by_model: model label -> {group: cm}, as evaluate returns."""
+    models = list(cms_by_model)
+    groups = list(cms_by_model[models[0]][attr])
+    fig, axes = plt.subplots(
+        len(models),
+        len(groups),
+        figsize=(1.7 * len(groups), 1.7 * len(models)),
+        squeeze=False,
+    )
+    for row, model in enumerate(models):
+        for col, group in enumerate(groups):
+            ax = axes[row, col]
+            cm = cms_by_model[model][attr][group]
+            norm = cm / cm.sum(axis=1, keepdims=True)
+            ax.imshow(norm, cmap="Blues", vmin=0, vmax=1)
+            for i in range(2):
+                for j in range(2):
+                    ax.text(
+                        j,
+                        i,
+                        f"{norm[i, j]:.2f}",
+                        ha="center",
+                        va="center",
+                        color="white" if norm[i, j] > 0.5 else INK,
+                    )
+            if row == 0:
+                ax.set_title(f"{group} (n = {cm.sum()})", fontsize=8)
+            ax.set_xticks(range(2), LABELS if row == len(models) - 1 else [])
+            ax.set_yticks(range(2), LABELS if col == 0 else [])
+            ax.tick_params(length=0)
+            for spine in ax.spines.values():
+                spine.set_visible(False)
+            if col == 0:
+                ax.set_ylabel(f"{model}\nClase real")
+            if row == len(models) - 1:
+                ax.set_xlabel("Clase predicha")
+    fig.tight_layout()
+    fig.savefig(path, bbox_inches="tight")
+    plt.close(fig)
+
+
+def plot_grid(df, original, value_col, label, cmap, path, gap_of_pruned=False,
+              subtitle="(brecha entre grupos de {name})", center=None, attributes=None):
     """One heatmap per pruned attribute: rows lambda, columns p. The column p = 0 is the
-    original model (the same value for every lambda, since nothing is pruned)."""
-    attributes = list(ATTRIBUTE_COLUMN)
+    original model (the same value for every lambda, since nothing is pruned).
+
+    gap_of_pruned: value_col has an {attr} field, filled with the pruned attribute; the panel
+    title then gets `subtitle`. center: for diverging colormaps, the value at the middle of the
+    color scale (the scale is made symmetric around it). attributes: pruned attributes to plot,
+    one panel each (default: all)."""
+    attributes = attributes or list(ATTRIBUTE_COLUMN)
     tables = {}
     for name in attributes:
-        col = value_col.format(attr=ATTRIBUTE_COLUMN[name]) if gap_of_pruned else value_col
-        table = df[df["attribute"] == name].pivot(index="scalar", columns="percentage", values=col)
+        col = (
+            value_col.format(attr=ATTRIBUTE_COLUMN[name])
+            if gap_of_pruned
+            else value_col
+        )
+        table = df[df["attribute"] == name].pivot(
+            index="scalar", columns="percentage", values=col
+        )
         table.insert(0, 0.0, original[col])  # p = 0: original model
         tables[name] = table.sort_index().sort_index(axis=1)
     all_values = np.concatenate([t.to_numpy().ravel() for t in tables.values()])
     vmin, vmax = np.nanmin(all_values), np.nanmax(all_values)
+    if center is not None:
+        half = np.nanmax(np.abs(all_values - center))
+        vmin, vmax = center - half, center + half
 
-    fig, axes = plt.subplots(1, len(attributes), figsize=(7.0, 2.3), sharey=True)
+    # three panels fill the page width; one panel fits in one column
+    width = 7.0 if len(attributes) > 1 else 3.2
+    fig, axes = plt.subplots(1, len(attributes), figsize=(width, 2.3), sharey=True, squeeze=False)
+    axes = axes[0]
     for ax, name in zip(axes, attributes):
         table = tables[name]
         values = table.to_numpy(dtype=float)
         im = ax.imshow(values, cmap=cmap, vmin=vmin, vmax=vmax, aspect="auto")
         for i in range(values.shape[0]):
             for j in range(values.shape[1]):
-                dark = (values[i, j] - vmin) / (vmax - vmin) > 0.6
-                ax.text(j, i, f"{values[i, j]:.3f}", ha="center", va="center", fontsize=6.5,
-                        color="white" if dark else INK)
+                position = (values[i, j] - vmin) / (vmax - vmin)
+                # diverging: dark at both ends of the scale
+                dark = abs(position - 0.5) > 0.3 if center is not None else position > 0.6
+                ax.text(
+                    j,
+                    i,
+                    f"{values[i, j]:.3f}",
+                    ha="center",
+                    va="center",
+                    fontsize=6.5,
+                    color="white" if dark else INK,
+                )
         # line that separates the original model from the pruned ones
         ax.axvline(0.5, color="white", lw=2)
-        ax.set_xticks(range(values.shape[1]), ["0\n(original)"] + [f"{p:g}" for p in table.columns[1:]])
+        ax.set_xticks(
+            range(values.shape[1]),
+            ["0\n(original)"] + [f"{p:g}" for p in table.columns[1:]],
+        )
         ax.set_yticks(range(values.shape[0]), [f"{s:g}" for s in table.index])
         ax.set_xlabel("Fracción podada $p$")
         title = f"Poda por {name.lower()}"
-        if gap_of_pruned:
-            title += f"\n(brecha entre grupos de {name.lower()})"
+        if gap_of_pruned and subtitle:
+            title += "\n" + subtitle.format(name=name.lower())
         ax.set_title(title, fontsize=8)
         ax.tick_params(length=0)
         for spine in ax.spines.values():
@@ -159,6 +251,25 @@ def plot_grid(df, original, value_col, label, cmap, path, gap_of_pruned=False):
     cbar.outline.set_visible(False)
     fig.savefig(path, bbox_inches="tight")
     plt.close(fig)
+
+
+def plot_fairness_heatmaps(pruned, original, graph_dir, attributes=None):
+    """All the lambda x p heatmaps of fairness_metrics.csv, in graph_dir."""
+    graph_dir.mkdir(parents=True, exist_ok=True)
+    common = {"attributes": attributes}
+    plot_grid(pruned, original, "accuracy", "Exactitud", "Blues",
+              graph_dir / "heatmap_accuracy.pdf", **common)
+    plot_grid(pruned, original, "f1_macro", "F1 macro", "Blues",
+              graph_dir / "heatmap_f1_macro.pdf", **common)
+    plot_grid(pruned, original, "balanced_accuracy", "Exactitud balanceada", "Blues",
+              graph_dir / "heatmap_balanced_accuracy.pdf", **common)
+    plot_grid(pruned, original, "brecha_tpr_{attr}", "Brecha de TPR (máx $-$ mín)", "Oranges",
+              graph_dir / "heatmap_brecha_tpr.pdf", gap_of_pruned=True, **common)
+    plot_grid(pruned, original, "brecha_f1_{attr}", "Brecha de F1 macro (máx $-$ mín)", "Oranges",
+              graph_dir / "heatmap_brecha_f1.pdf", gap_of_pruned=True, **common)
+    # gap between women and men for every pruning strategy (not only the pruning by sex)
+    plot_grid(pruned, original, "brecha_tpr_sex", "Brecha de TPR entre sexos", "Oranges",
+              graph_dir / "heatmap_brecha_tpr_sexo.pdf", **common)
 
 
 if __name__ == "__main__":
@@ -172,37 +283,62 @@ if __name__ == "__main__":
     # original model
     model = load_model(RUN, x.shape[1])
     original, cms = evaluate(y, predict(model, x), groups)
-    plot_confusion_by_group(cms, "Modelo original", ORIGINAL_DIR / "figures/confusion_matrix_by_group.pdf")
+    plot_confusion_by_group(
+        cms,
+        "Modelo original",
+        ORIGINAL_DIR / f"figures/confusion_matrix_by_group_{ACTIVATION_FUNC}.pdf",
+    )
+    cms_original = cms
     rows = [{"attribute": "original", "scalar": np.nan, "percentage": 0.0, **original}]
 
     # pruned models
     for path in sorted(ROOT_DIR.rglob("pruned_model.pth")):
         params = json.loads((path.parent / "parameters.json").read_text())
-        model = LitMLP(x.shape[1], hidden_dims=model.hparams.hidden_dims)
+        # same architecture and activation as the original, with the pruned weights
+        model = load_model(RUN, x.shape[1])
         model.load_state_dict(torch.load(path, map_location="cpu", weights_only=True))
-        model.eval()
         row, cms = evaluate(y, predict(model, x), groups)
         title = f"Poda por {params['attribute'].lower()}, $\\lambda$ = {params['scalar']:g}, p = {params['percentage']:g}"
-        plot_confusion_by_group(cms, title, path.parent / "confusion_matrix_by_group.pdf")
+        plot_confusion_by_group(
+            cms, title, path.parent / "confusion_matrix_by_group.pdf"
+        )
         rows.append({**params, **row})
+        if all(params[k] == v for k, v in COMPARISON.items()):
+            plot_confusion_comparison(
+                {"Original": cms_original, "Podado": cms},
+                "sex",
+                ORIGINAL_DIR / f"figures/confusion_matrix_sexo_original_vs_podado_{ACTIVATION_FUNC}.pdf",
+            )
 
     df = pd.DataFrame(rows)
     df.to_csv(CSV_PATH, index=False)
     print(f"saved {CSV_PATH} ({len(df)} models)")
 
     pruned = df[df["attribute"] != "original"]
-    plot_grid(pruned, original, "accuracy", "Exactitud", "Blues",
-              GRAPH_DIR / "heatmap_accuracy.pdf")
-    plot_grid(pruned, original, "brecha_tpr_{attr}", "Brecha de TPR (máx $-$ mín)", "Oranges",
-              GRAPH_DIR / "heatmap_brecha_tpr.pdf", gap_of_pruned=True)
-    plot_grid(pruned, original, "brecha_f1_{attr}", "Brecha de F1 macro (máx $-$ mín)", "Oranges",
-              GRAPH_DIR / "heatmap_brecha_f1.pdf", gap_of_pruned=True)
+    plot_fairness_heatmaps(pruned, original, GRAPH_DIR)
+    # only the pruning by sex, one panel per figure (main body of the report)
+    plot_fairness_heatmaps(pruned, original, GRAPH_DIR / "solo_sexo", attributes=["Sexo"])
     print(f"saved heatmaps in {GRAPH_DIR}")
 
-    cols = ["accuracy", "brecha_tpr_sex", "brecha_tpr_race", "brecha_tpr_age",
-            "brecha_f1_sex", "brecha_f1_race", "brecha_f1_age",
-            "brecha_pos_sex", "brecha_pos_race", "brecha_pos_age"]
+    cols = [
+        "accuracy",
+        "f1_macro",
+        "balanced_accuracy",
+        "brecha_tpr_sex",
+        "brecha_tpr_race",
+        "brecha_tpr_age",
+        "brecha_f1_sex",
+        "brecha_f1_race",
+        "brecha_f1_age",
+        "brecha_pos_sex",
+        "brecha_pos_race",
+        "brecha_pos_age",
+    ]
     print("\noriginal model:")
     print(pd.Series(original)[cols].round(3).to_string())
     print("\npruned models:")
-    print(pruned.set_index(["attribute", "scalar", "percentage"])[cols].round(3).to_string())
+    print(
+        pruned.set_index(["attribute", "scalar", "percentage"])[cols]
+        .round(3)
+        .to_string()
+    )

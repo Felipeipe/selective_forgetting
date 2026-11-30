@@ -1,22 +1,37 @@
-from main import LitMLP, load_adult, plot_confusion_matrix, fetch_adult
-import torch
-from torch.utils import data
-import lightning as L
-from pathlib import Path
-from mutual_information import HEATMAP_FIG, get_representations, mi_table, output_mi_table, protected_attributes, plot_mi_heatmap, mine_table, plot_mine
 import json
+from pathlib import Path
+
+import lightning as L
 import numpy as np
+import torch
 from sklearn.metrics import balanced_accuracy_score, f1_score
+from torch.utils import data
 
-ROOT_DIR = Path("pruned_models")
+from main import fetch_adult, load_adult, plot_confusion_matrix
+from mutual_information import (
+    RUN as ORIGINAL_RUN,
+)
+from mutual_information import (
+    get_representations,
+    load_model,
+    mi_table,
+    mine_table,
+    output_mi_table,
+    plot_mi_heatmap,
+    plot_mine,
+    protected_attributes,
+)
+from prune import PRUNED_DIR
+
+ROOT_DIR = PRUNED_DIR  # pruned_models/<activation>, written by prune.py
 
 
-def load_final_model(model, path):
-    print ("loading model from", path)
-    checkpoint = torch.load(path, map_location="cpu", weights_only=True)
-    model.load_state_dict(checkpoint)
-    model.eval()
-    return model
+def load_final_model(path, input_dim):
+    """Original model (same architecture and activation) with the pruned weights."""
+    print("loading pruned weights from", path)
+    model = load_model(ORIGINAL_RUN, input_dim)
+    model.load_state_dict(torch.load(path, map_location="cpu", weights_only=True))
+    return model.eval()
 
 
 if __name__ == "__main__":
@@ -41,10 +56,8 @@ if __name__ == "__main__":
 
     trainer = L.Trainer(accelerator="auto", devices="auto", logger=False)
 
-    for RUN in ROOT_DIR.rglob("pruned_model.pth"):
-
+    for RUN in sorted(ROOT_DIR.rglob("pruned_model.pth")):
         OUT_DIR = RUN.parent
-        OUT_DIR.mkdir(parents=True, exist_ok=True)
 
         NEURON_CSV = OUT_DIR / "mi_per_neuron.csv"
         OUTPUT_CSV = OUT_DIR / "mi_output.csv"
@@ -53,16 +66,16 @@ if __name__ == "__main__":
         MINE_FIG = OUT_DIR / "figures/mi_mine_por_capa.pdf"
         HEATMAP_FIG.parent.mkdir(parents=True, exist_ok=True)
 
-        model = LitMLP(input_dim, hidden_dims=[64, 32, 16], lr=1e-3)
-        model = load_final_model(model, RUN)
+        # MINE is slow: skip the models already evaluated, so an interrupted run can resume
+        if MINE_CSV.exists():
+            print("already evaluated, skipping", OUT_DIR)
+            continue
+
+        model = load_final_model(RUN, input_dim)
 
         results = trainer.test(
             model=model,
-            dataloaders=data.DataLoader(
-                test,
-                batch_size=1024,
-                num_workers=0
-            )
+            dataloaders=data.DataLoader(test, batch_size=1024, num_workers=0),
         )
 
         cm = model.confmat.cpu().numpy()
@@ -83,7 +96,7 @@ if __name__ == "__main__":
             "accuracy": float(accuracy),
             "balanced_accuracy": float(balanced_accuracy),
             "f1_macro": float(f1_macro),
-            "confusion_matrix": cm.tolist()
+            "confusion_matrix": cm.tolist(),
         }
 
         with open(OUT_DIR / "metrics.json", "w") as f:
@@ -121,9 +134,7 @@ if __name__ == "__main__":
         print()
 
         mine = mine_table(
-            model, x, y, Z, device,
-            activations=activations,
-            logits=logits
+            model, x, y, Z, device, activations=activations, logits=logits
         )
 
         mine.to_csv(MINE_CSV)

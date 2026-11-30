@@ -1,0 +1,7 @@
+{
+    "run": "lightning_logs/activation_relu/version_0",
+    "activation": "relu",
+    "attribute": "Raza",
+    "scalar": 2.0,
+    "percentage": 0.2
+}

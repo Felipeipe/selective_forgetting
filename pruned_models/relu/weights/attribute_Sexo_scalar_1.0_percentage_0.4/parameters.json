@@ -1,0 +1,7 @@
+{
+    "run": "lightning_logs/activation_relu/version_0",
+    "activation": "relu",
+    "attribute": "Sexo",
+    "scalar": 1.0,
+    "percentage": 0.4
+}

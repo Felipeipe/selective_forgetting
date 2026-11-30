@@ -1,4 +1,5 @@
-"""Aggregate the runs in lightning_logs/ into figures and summary stats (mean ± std)."""
+"""Aggregate the 5 runs of each activation in lightning_logs/ into figures (training curves,
+confusion matrices) and test metrics (mean ± std), for the report."""
 
 from pathlib import Path
 
@@ -30,16 +31,15 @@ plt.rcParams.update(
 )
 
 
-# experiment -> (runs in lightning_logs, attributes removed from the model input).
-# The suffix is appended to every figure name of that experiment.
-EXPERIMENTS = {
-    "": (range(0, 5), ["sex", "race", "age"]),
-    "_con_protegidas": (range(5, 10), []),
-}
+# activation -> runs (seeds) written by main.py in lightning_logs/activation_<act>/version_<seed>.
+# The models never see the protected attributes (main.PROTECTED_ATTRS). The suffix "_<act>"
+# is appended to every figure name.
+ACTIVATIONS = ["relu", "gelu"]
+SEEDS = range(5)
 
 
-def run_dirs(versions):
-    return [LOG_DIR / f"version_{v}" for v in versions]
+def run_dirs(activation, seeds=SEEDS):
+    return [LOG_DIR / f"activation_{activation}" / f"version_{s}" for s in seeds]
 
 
 def epoch_curves(run):
@@ -84,11 +84,13 @@ def plot_accuracy_curves(curves, path):
 
 
 @torch.no_grad()
-def test_predictions(run, test):
+def test_logits(run, test):
     ckpt = next((run / "checkpoints").glob("*.ckpt"))
-    model = LitMLP.load_from_checkpoint(ckpt, map_location="cpu").eval()
+    # the checkpoint stores the activation module, which torch.load must be allowed to load
+    with torch.serialization.safe_globals([torch.nn.ReLU, torch.nn.GELU]):
+        model = LitMLP.load_from_checkpoint(ckpt, map_location="cpu").eval()
     x, _ = test.tensors
-    return model(x).argmax(dim=1).numpy()
+    return model(x)
 
 
 def confusion_matrix(y, pred):
@@ -156,29 +158,44 @@ def group_metrics(cms):
     return pd.DataFrame({k: [v.mean(), v.std(ddof=1)] for k, v in metrics.items()}, index=["mean", "std"])
 
 
-def test_metrics(run):
-    df = pd.read_csv(run / "metrics.csv")
-    return df.dropna(subset=["test_acc"]).iloc[-1][["test_acc", "test_loss"]]
+def f1(tp, fp, fn):
+    # F1 of one class; 0 if the class is never predicted nor present
+    return 2 * tp / (2 * tp + fp + fn) if tp + fp + fn > 0 else 0.0
+
+
+def test_metrics(y, logits):
+    """Test metrics of one run (Table I of the report)."""
+    (tn, fp), (fn, tp) = confusion_matrix(y, logits.argmax(dim=1).numpy())
+    tpr, tnr = tp / (tp + fn), tn / (tn + fp)
+    return {
+        "exactitud": (tp + tn) / (tn + fp + fn + tp),
+        "exactitud balanceada": (tpr + tnr) / 2,
+        "F1 macro": (f1(tp, fp, fn) + f1(tn, fn, fp)) / 2,
+        "entropía cruzada": torch.nn.functional.cross_entropy(logits, torch.from_numpy(y)).item(),
+    }
 
 
 if __name__ == "__main__":
     FIG_DIR.mkdir(parents=True, exist_ok=True)
     sex = test_sex()
+    _, _, test = load_adult()
+    y = test.tensors[1].numpy()
 
-    for suffix, (versions, removed) in EXPERIMENTS.items():
-        runs = run_dirs(versions)
-        print(f"\n===== {[r.name for r in runs]}, attributes removed: {removed}")
+    for act in ACTIVATIONS:
+        suffix = f"_{act}"
+        runs = run_dirs(act)
+        print(f"\n===== {act}: {[str(r) for r in runs]}")
 
-        metrics = pd.DataFrame([test_metrics(r) for r in runs])
-        print(metrics.agg(["mean", "std"]))
+        logits = [test_logits(r, test) for r in runs]
+        metrics = pd.DataFrame([test_metrics(y, l) for l in logits])
+        print("test metrics (mean ± std over runs):")
+        print(metrics.agg(["mean", "std"]).T.round(3))
 
         curves = [epoch_curves(r) for r in runs]
         plot_loss_curves(curves, FIG_DIR / f"loss_curves{suffix}.pdf")
         plot_accuracy_curves(curves, FIG_DIR / f"accuracy_curves{suffix}.pdf")
 
-        _, _, test = load_adult(protected_attributes=removed)
-        y = test.tensors[1].numpy()
-        preds = [test_predictions(r, test) for r in runs]
+        preds = [l.argmax(dim=1).numpy() for l in logits]
         cms = np.stack([confusion_matrix(y, p) for p in preds])
         plot_confusion_matrix(cms, FIG_DIR / f"confusion_matrix{suffix}.pdf")
 

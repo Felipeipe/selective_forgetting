@@ -1,0 +1,7 @@
+{
+    "run": "lightning_logs/activation_relu/version_0",
+    "activation": "relu",
+    "attribute": "Edad",
+    "scalar": 0.5,
+    "percentage": 0.1
+}

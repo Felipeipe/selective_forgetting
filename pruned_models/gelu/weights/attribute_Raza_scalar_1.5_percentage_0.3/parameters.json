@@ -1,0 +1,7 @@
+{
+    "run": "lightning_logs/activation_gelu/version_0",
+    "activation": "gelu",
+    "attribute": "Raza",
+    "scalar": 1.5,
+    "percentage": 0.3
+}
